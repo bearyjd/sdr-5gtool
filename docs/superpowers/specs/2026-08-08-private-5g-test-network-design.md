@@ -8,20 +8,20 @@ protocol research: RRC connection setup, paging, authentication/AKA, and
 related layers beyond broadcast. No connection to, interception of, or
 interference with any commercial carrier network.
 
-Hardware on hand: bladeRF 2.0 micro xA9 (one unit). Host: native Linux
-(bare metal), chosen specifically because Docker + bladeRF USB passthrough
-and OCUDU's real-time RF path are most reliable there (VMs add USB
-passthrough and scheduling jitter that hurts real-time RF timing).
+Hardware on hand: none. The target host is native Linux, which supports
+Docker networking for the simulation and direct USB access for later SDR tests.
 
 ## Scope & Phasing
 
-This is one design covering three phases, sharing one Docker Compose
-topology switched by a config flag:
+This is one design covering three phases around one Docker Compose
+topology. Only phase 1 is implemented (in `lab/`); switching the same
+topology to real radios by config flag is deferred until radios exist:
 
 1. **ZMQ simulation** — core + gNB + UE all in software, no RF hardware,
    zero regulatory surface. Fastest iteration for protocol logic.
-2. **Coax-connected real-RF validation** — same stack, gNB and UE driven by
-   the bladeRF over a direct coax + attenuator connection (no antennas, no
+   Implemented in `lab/` (see `lab/README.md`).
+2. **Coax-connected real-RF validation** — same stack, gNB and UE each driven
+   by its own SDR over a direct coax + attenuator connection (no antennas, no
    radiation). Validates the actual SDR TX/RX chain, gain, and timing
    without touching spectrum regulation.
 3. **Over-the-air (OTA)** — antennas attached, actual radiation. Gated on
@@ -51,10 +51,13 @@ Note: the srsRAN Project repository was archived on 2026-06-01; its successor
 is OCUDU (gitlab.com/ocudu/ocudu, docs: docs.ocudu.org). Config and docker
 references below use the `ocudu/docker` layout.
 
-Driven by the bladeRF 2.0 micro xA9 through OCUDU's `bladerf` RF driver
-(UNVERIFIED in OCUDU; pending check, tracked as a separate finding)
-for real hardware (phases 2–3), or the `zmq` driver for simulation
-(phase 1) — same gNB codebase, different RF backend selected by config.
+Uses the `zmq` driver for simulation (phase 1) and, for real hardware
+(phases 2–3), is planned to use the `uhd` driver with a USRP B210 — same gNB
+codebase, different RF backend. OCUDU's installation guide lists UHD
+(v4.6.0.0) and ZMQ as its only supported RF drivers
+(https://docs.ocudu.org/user_manual/installation/). The `lab/` gNB image is
+built with ZeroMQ and without UHD, so hardware use needs a different build as
+well as a different config.
 
 ### UE: srsUE (5G NR)
 
@@ -66,12 +69,29 @@ and (b) the UE process moves from a container to real hardware attached to
 the RAN over the air or via a shielded coupler. Nothing else in this
 design changes.
 
-**Hardware constraint:** with a single bladeRF, the gNB and srsUE cannot
-both hold the physical device at once in phase 2/3. Either acquire a
-second bladeRF (recommended if hardware-chain validation becomes a
-regular activity) or run one side (typically srsUE) as a bare-metal
-process against the bladeRF while gNB stays on ZMQ during any interim
-step — call out explicitly in the runbook rather than silently assumed.
+**Phase 2 hardware (planning candidate):** two Ettus USRP B210s, one for the
+OCUDU gNB and one for srsUE. Nothing has been bought, and nothing should be
+bought before it is needed. The OCUDU srsUE tutorial uses two B210s over USB 3
+with the `uhd` driver on both sides, in an over-the-air setup
+(https://docs.ocudu.org/tutorials/srsue/). It calls an external 10 MHz
+reference or GPSDO ideal but not strictly required, and its B210 config
+examples select an external clock. The `lab/` srsUE image is also built without
+UHD.
+
+Unverified, to check before any purchase:
+- The same two-B210 pairing over coax; the tutorial does not document a cabled
+  setup.
+- Whether the cabled setup needs the external reference.
+- The attenuation value. The srsRAN 4G srsUE guide says to use at least 30 dB
+  on cabled USRP connections
+  (https://docs.srsran.com/projects/4g/en/latest/usermanuals/source/srsue/source/2_ue_getstarted.html),
+  but this has not been checked for this gNB/UE pairing or against the B210's
+  input limits.
+- The UHD version for srsUE. The srsRAN 4G installation guide recommends
+  3.9.7 or 3.15
+  (https://docs.srsran.com/projects/4g/en/latest/general/source/1_installation.html),
+  while OCUDU lists 4.6.0.0.
+- Whether the target host sustains real-time operation with both radios.
 
 ## Subscriber Provisioning
 
@@ -84,6 +104,8 @@ step — call out explicitly in the runbook rather than silently assumed.
   control).
 - srsUE reads IMSI/Ki/OPc directly from its config file — no physical SIM
   required for phases 1–2.
+- The phase-1 lab provisions its single subscriber at startup from
+  `lab/core.env`, using a public test vector that matches `lab/ue.conf`.
 
 ## RF Containment & Regulatory Status
 
@@ -108,12 +130,12 @@ not assumed authorization:
 
 - **Phase 1 (ZMQ):** No RF hardware involved. No regulatory dependency at
   all — always safe to run regardless of licensing status.
-- **Phase 2 (coax/attenuator):** Direct cable connection between bladeRF
-  TX/RX ports, attenuated into the device's safe/linear range, no antennas
-  attached, no radiation. This validates the real hardware signal chain
-  (modulation, RF front end, timing) without engaging spectrum regulation
-  at all — treated as the default and sufficient "confirm the equipment
-  works" step, matching the original goal.
+- **Phase 2 (coax/attenuator):** Direct cable connections between the TX and
+  RX ports of the two SDRs (gNB TX to UE RX, UE TX to gNB RX), attenuated into
+  the devices' safe/linear range, no antennas attached, no radiation. This
+  validates the real hardware signal chain (modulation, RF front end, timing)
+  without engaging spectrum regulation at all — treated as the default and
+  sufficient "confirm the equipment works" step, matching the original goal.
 - **Phase 3 (OTA) — explicitly gated, not scheduled:**
   - *Current state:* not authorized to transmit over the air. The general
     mandate does not yet specify bands/power/area, and Somalia's common
@@ -128,57 +150,69 @@ not assumed authorization:
     Hormuud's (and any other operator's) licensed allocations to minimize
     interference risk even where technically authorized.
   - This design deliberately does not implement or schedule any OTA step;
-    it only reserves the phase-3 slot in the Compose topology (see below)
-    for whenever the unlock condition above is met.
+    it only reserves the phase-3 slot in the planned Compose topology (see
+    below) for whenever the unlock condition above is met.
 
 ## Docker Compose Topology
 
-- One core stack (Open5GS: AMF/SMF/UPF/etc. + MongoDB + WebUI) that runs
-  identically regardless of RAN/UE mode.
-- RAN and UE containers are parameterized by a single env var,
-  `RF_MODE=zmq|bladerf`, which selects which OCUDU config file is mounted
-  in:
-  - `zmq` — gNB and UE configs point at each other over `tcp://` sockets
-    (ZeroMQ transport), phase 1.
-  - `bladerf` — gNB and UE configs point at the physical bladeRF via USB
-    passthrough, phase 2 (coax) and phase 3 (OTA) share this same mode;
-    the only difference between phase 2 and 3 is whether antennas are
-    physically attached, which is outside Docker's control and called out
-    as a manual runbook step, not a config value.
-- Compose profiles (`sim` / `hw`) gate which containers start, so
-  `docker compose --profile sim up` never touches the bladeRF and
-  `docker compose --profile hw up` requires the device to be present.
-- Given the single-bladeRF constraint above, the `hw` profile's initial
-  runbook documents running srsUE as a bare-metal process (not
-  containerized) against the one physical device while gNB uses `zmq`,
-  until/unless a second bladeRF is acquired.
+Implemented for phase 1 (`lab/compose.yaml`):
+- Three services: `core` (Open5GS, using MongoDB at a loopback address), `gnb`
+  (OCUDU), and `ue` (srsUE), on an internal network with fixed addresses and no
+  published ports. There is no separate WebUI service, but the upstream core
+  image entrypoint still starts the Open5GS WebUI, with default credentials,
+  inside `core`. The lab provisions its subscriber through `lab/core.env`.
+- gNB and UE configs point at each other over `tcp://` sockets (ZeroMQ
+  transport).
+- `lab/smoke_test.sh` checks that srsUE acquires its address and can ping the
+  core's gateway through its tunnel.
+
+Deferred until radios exist (not implemented):
+- A single env var, `RF_MODE=zmq|uhd`, selecting which RAN and UE config files
+  are mounted in, with the core stack running identically in either mode.
+  - `zmq` — the phase-1 transport.
+  - `uhd` — gNB and UE configs each point at their own B210 via USB
+    passthrough. Phase 2 (coax) and phase 3 (OTA) share this mode; the only
+    difference between them is whether antennas are physically attached, which
+    is outside Docker's control and called out as a manual runbook step, not a
+    config value.
+- Compose profiles (`sim` / `hw`) gating which containers start, so
+  `docker compose --profile sim up` never touches a radio and
+  `docker compose --profile hw up` requires the devices to be present.
+- UHD-enabled gNB and srsUE image builds.
 
 ## Research / Learning Path
 
-1. ZMQ simulation: bring up core + gNB + UE, verify basic
+1. ZMQ simulation: bring up core + gNB + UE (`lab/`), verify basic
    registration/attach end-to-end.
-2. Still in ZMQ: exercise paging, then AKA in detail (this is where most
-   of the protocol-research value is, and it's fully available in
-   simulation).
-3. Coax-connected real-RF validation: repeat the same registration flow
-   over the physical bladeRF chain, confirm timing/gain settings hold up
-   against real hardware.
-4. Once 2+ cells are available (real or simulated), explore handover.
-   srsUE does not support handover
-   (see https://docs.ocudu.org/tutorials/srsue), so this step needs a
-   different UE: OAI nrUE over ZMQ (unverified for handover) or a COTS UE
-   following the OCUDU intra-gNB handover tutorial.
+2. Still in ZMQ: exercise AKA in detail (this is where most of the
+   protocol-research value is, and it's available in simulation). srsUE NR
+   cannot receive paging (release_23_11 leaves it unimplemented), so paging
+   needs a different UE whose support is still to be verified.
+3. Coax-connected real-RF validation, once radios exist: repeat the same
+   registration flow over the physical SDR chain, confirm timing/gain settings
+   hold up against real hardware.
+4. Once 2+ cells are available, explore handover. srsUE does not support
+   handover (see https://docs.ocudu.org/tutorials/srsue), so this step needs a
+   different UE:
+   - In simulation, OAI nrUE over ZMQ is the only candidate, and it is
+     unverified for handover.
+   - A COTS UE following the OCUDU intra-gNB handover tutorial
+     (https://docs.ocudu.org/tutorials/handover/) is not available in
+     simulation. It needs real radio hardware with two independent RF chains
+     (the tutorial uses an X310; a B200-series USRP, including the B210
+     planned for phase 2, is unsuitable). It also needs either the phase-3
+     unlock or a separately verified cabled or shielded setup.
 5. OTA: deferred until the phase-3 unlock condition above is met.
 
 ## Testing
 
-- Phase 1 is the primary test environment — every protocol flow (attach,
-  paging, AKA) gets validated here first with srsUE since
-  it's fast to iterate and requires no hardware. Handover is not
-  validated with srsUE (unsupported); see learning-path step 4.
-- Phase 2 is a hardware-chain smoke test, not a protocol test: same flows,
-  same expected outcomes as phase 1, just confirming the bladeRF path
-  doesn't introduce timing/gain issues that break what already worked in
-  simulation.
+- Phase 1 is the primary test environment — the srsUE protocol flows
+  (attach/registration, AKA) get validated here first since it's fast to
+  iterate and requires no hardware. Paging and handover are not validated with
+  srsUE (unsupported); see learning-path steps 2 and 4.
+- Phase 2 (deferred until radios exist) is a hardware-chain smoke test, not a
+  protocol test: same flows, same expected outcomes as phase 1, just
+  confirming the SDR path doesn't introduce timing/gain issues that break
+  what already worked in simulation.
 - No automated CI is in scope for this lab — it's a manual research
   environment, not a shipped product.

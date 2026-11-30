@@ -1,0 +1,72 @@
+name: sdr-5gtool-zmq
+
+services:
+  core:
+    image: localhost/sdr-5gtool/core:lab
+    build:
+      context: ${LAB_CORE_CONTEXT:-https://github.com/ocudu/ocudu.git#76a15775c97010b58276f3cd8aed433620cdcce9:docker/open5gs}
+      target: open5gs
+      args:
+        NUM_JOBS: ${LAB_BUILD_JOBS:-2}
+    env_file: core.env
+    privileged: true
+    command: ["5gc", "-c", "open5gs-5gc.yml"]
+    volumes:
+      - ./setup_tun.py:/open5gs/setup_tun.py:ro
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.5", "7777"]
+      interval: 3s
+      timeout: 2s
+      retries: 40
+    networks:
+      lab:
+        ipv4_address: 10.53.1.2
+
+  gnb:
+    image: localhost/sdr-5gtool/gnb:lab
+    build:
+      context: ./gnb
+      args:
+        BUILD_JOBS: ${LAB_BUILD_JOBS:-8}
+    cap_add:
+      - SYS_NICE
+      - IPC_LOCK
+    command: ["gnb", "-c", "/lab/gnb.yaml"]
+    volumes:
+      - ./gnb.yaml:/lab/gnb.yaml:ro
+    depends_on:
+      core:
+        condition: service_healthy
+    networks:
+      lab:
+        ipv4_address: 10.53.1.3
+
+  ue:
+    image: localhost/sdr-5gtool/ue:lab
+    build:
+      context: ./ue
+      args:
+        BUILD_JOBS: ${LAB_BUILD_JOBS:-2}
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_NICE
+      - IPC_LOCK
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    command: ["stdbuf", "-oL", "srsue", "/lab/ue.conf"]
+    volumes:
+      - ./ue.conf:/lab/ue.conf:ro
+    depends_on:
+      gnb:
+        condition: service_started
+    networks:
+      lab:
+        ipv4_address: 10.53.1.4
+
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.53.1.0/24
